@@ -24,7 +24,8 @@ problems = []
 has_ofl = any('ofl' in f.lower() for f in files)
 for f in files:
     low, p = f.lower(), HERE / f
-    if low.rsplit('/', 1)[-1] in BAD_NAMES or '.md.bak-' in low: problems.append(f'{f}：个人数据 / 本机文件，不该公开')
+    name = low.rsplit('/', 1)[-1]
+    if name in BAD_NAMES or name.startswith('run.log.') or '.md.bak-' in low: problems.append(f'{f}：个人数据 / 本机文件，不该公开')
     if low.startswith(BAD_DIRS): problems.append(f'{f}：本机目录，不该公开')
     if low.endswith(BAD_EXT): problems.append(f'{f}：模型 / 音频文件，不该公开')
     if any(s in low for s in BAD_SUBSTR): problems.append(f'{f}：许可不允许分发')

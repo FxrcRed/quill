@@ -1,6 +1,6 @@
 """本地英文语音输入（图形界面版）：按住快捷键或界面按钮说英文 → Whisper 识别 → Qwen 改语病 + 中文翻译 → 粘贴到光标处。
 双击桌面「Quill」图标启动（pythonw，无黑框）。--selftest：无人值守自检，结果写 run.log 后退出。"""
-import base64, http.client, io, math, ctypes, ctypes.wintypes, difflib, itertools, json, os, queue, re, shutil, socket, subprocess, sys, threading, time, traceback, urllib.error, urllib.request, wave
+import base64, http.client, io, logging, logging.handlers, math, ctypes, ctypes.wintypes, difflib, itertools, json, os, queue, re, shutil, socket, subprocess, sys, threading, time, traceback, urllib.error, urllib.request, wave
 from datetime import datetime, timedelta
 from pathlib import Path
 import tkinter as tk
@@ -199,10 +199,53 @@ def tap(vk):
 
 
 # ---- 日志 / 设置 ----
+LOG_FILE = HERE / 'run.log'  # 按天轮转（保留 7 天），测试脚本可指向临时文件以隔离现场
+_log_lock = threading.Lock()
+_log_state = [None, None]  # [Path, _DailyLogHandler]
+_log_to_stderr = False  # --asr-worker 子进程置为 True，经 stderr 交给主进程统一写盘，避免 Windows 跨天轮转锁文件
+
+class _DailyLogHandler(logging.handlers.TimedRotatingFileHandler):
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except PermissionError:
+            # Windows 下若 run.log 恰好被别的程序占着，延后重试轮转并继续写入当前文件
+            if self.stream is None: self.stream = self._open()
+            self.rolloverAt = int(time.time()) + 60
+
+def _log_handler():
+    path = Path(LOG_FILE)
+    if _log_state[0] != path or _log_state[1] is None:
+        old = _log_state[1]
+        if old is not None:
+            try: old.close()
+            except Exception: pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        h = _DailyLogHandler(str(path), when='midnight', interval=1, backupCount=7, encoding='utf-8', delay=True)
+        h.setFormatter(logging.Formatter('%(asctime)s %(message)s', '%Y-%m-%d %H:%M:%S'))
+        _log_state[:] = [path, h]
+    return _log_state[1]
+
+def close_log():
+    with _log_lock:
+        old = _log_state[1]
+        _log_state[:] = [None, None]
+        if old is not None:
+            try: old.close()
+            except Exception: pass
+
 def log(*a):
-    line = f'{datetime.now():%H:%M:%S} ' + ' '.join(map(str, a))
-    if sys.stdout: print(line, flush=True)
-    with open(HERE / 'run.log', 'a', encoding='utf-8') as f: f.write(line + '\n')
+    msg = ' '.join(map(str, a))
+    if _log_to_stderr:
+        if sys.stderr:
+            try: sys.stderr.buffer.write((msg + '\n').encode('utf-8', errors='replace')); sys.stderr.buffer.flush()
+            except Exception: pass
+        return
+    with _log_lock:
+        h = _log_handler()
+        rec = logging.LogRecord('quill', logging.INFO, '', 0, msg, (), None)
+        if sys.stdout: print(h.format(rec), flush=True)
+        h.handle(rec)
 
 _SYS_UI = 'zh' if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x04 else 'en'  # Windows 显示语言是中文就用中文界面
 def ui_lang(): return cfg.get('ui') or _SYS_UI  # 界面语言：设置里选过就用选的，没选跟随系统
@@ -417,7 +460,7 @@ def word_sugs():
 ui = queue.Queue()  # 后台线程 → 界面线程
 def post(*m): ui.put(m)
 SEG_NO = itertools.count()  # 每句一个编号：英文和中文翻译按它配对（按原话配，连说两句一样的话会配错）
-def notify(text, level='warn', toast=False): post('notice', text, level, toast)
+def notify(text, level='warn', toast=False, tag=None): post('notice', text, level, toast, tag)
 
 
 # ---- 改错（Ollama）----
@@ -549,16 +592,49 @@ def llm_vram():
             return next((round(m.get('size_vram', 0) / 2**30, 1) for m in json.loads(r.read()).get('models', []) if m['name'].split(':latest')[0] == LLM_MODEL), 0)
     except Exception: return None
 
+OLLAMA_BACKOFF = (5, 15, 45)  # 自动启动失败后的指数退避秒数；走完后再次失败则熔断，等手动重试或 setup.ps1 结束后复位
 ollama_proc = [None]  # Quill 自己拉起的 Ollama 进程；退出时只关它，不动用户本来开着的
 ollama_owned = [False]  # 这台机器上 Ollama 只给 Quill 用：启动时已经在跑的也算 Quill 的，退出一起关
-ollama_retry = [0.0]  # 自动启动失败后，这个时间之前不再自动试（没装 Ollama 的电脑别每 28 秒拉一次、弹一次提示）
+ollama_state = {'fails': 0, 'next_at': 0.0, 'delay': 0, 'tripped': False, 'starting': False, 'gen': 0}
+ollama_lock = threading.Lock()
+ollama_op_lock = threading.Lock()  # 串行化 ensure_ollama，避免后台自动重试与手动点击并发起两份进程
+ollama_wake = threading.Event()
+
+def ollama_snapshot():
+    with ollama_lock: return dict(ollama_state)
+
+def reset_ollama_retry(wake=True):
+    """清零退避与熔断状态（手动点击重试或 setup.ps1 结束后调用），并立刻唤醒后台检查线程。"""
+    with ollama_lock:
+        ollama_state.update(fails=0, next_at=0.0, delay=0, tripped=False)
+        ollama_state['gen'] += 1
+        gen = ollama_state['gen']
+    if wake: ollama_wake.set()
+    return gen
+
+def ollama_poll_delay():
+    with ollama_lock:
+        if ollama_state['next_at'] > 0 and not ollama_state['tripped']:
+            rem = ollama_state['next_at'] - time.time()
+            return 0.1 if rem <= 0 else min(8.0, max(0.5, rem))
+    return 8.0
+
+def ol_retry_info(snap, now=None):
+    """设置页「改错服务」重试等待文案：按 next_at 算剩余秒数，已到点或正在拉起时显示正在重试。"""
+    now = time.time() if now is None else now
+    fails = snap['fails']
+    rem = max(0, math.ceil(snap['next_at'] - now)) if snap['next_at'] > 0 else 0
+    if snap['starting'] or rem <= 0:
+        return L(f'自动启动失败 {fails} 次，正在重试…', f'Auto-start failed {fails}×; retrying now…')
+    return L(f'自动启动失败 {fails} 次，{rem} 秒后重试', f'Auto-start failed {fails}×; retrying in {rem}s')
+
 def start_ollama(quiet=False):
     """拉起 ollama serve，成功启动进程返回 True。quiet：自动重试时不再弹提示（第一次失败已经提示过）。"""
     exe = shutil.which('ollama') or os.path.expandvars(r'%LOCALAPPDATA%\Programs\Ollama\ollama.exe')
     try: ollama_proc[0] = subprocess.Popen([exe, 'serve'], creationflags=0x08000000, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); return True
     except Exception:
         log('启动 Ollama 失败', traceback.format_exc())
-        if not quiet: notify(L('找不到改错服务 Ollama，可能没装好。', 'Cannot find the cleanup service Ollama. It may not be installed.'), 'err')
+        if not quiet: notify(L('找不到改错服务 Ollama，可能没装好。', 'Cannot find the cleanup service Ollama. It may not be installed.'), 'err', tag='ollama')
         return False
 
 def stop_ollama():
@@ -573,17 +649,62 @@ def stop_ollama():
     except Exception: log('关闭 Ollama 失败', traceback.format_exc())
 
 def ensure_ollama(wait=20):
-    """改错服务没开就自己拉起（用户不该管这个）。返回等待后的最新状态。失败后 10 分钟内不再自动试，只第一次弹提示。"""
-    st = ollama_status()
-    if st != 'down': ollama_owned[0] = True; ollama_retry[0] = 0.0; return st
-    if time.time() < ollama_retry[0]: return st
-    log('改错服务没开，自动启动')
-    if start_ollama(quiet=ollama_retry[0] > 0):
-        end = time.time() + wait
-        while time.time() < end:
-            time.sleep(1); st = ollama_status()
-            if st != 'down': ollama_owned[0] = True; ollama_retry[0] = 0.0; log('改错服务已自动启动'); return st
-    log('自动启动改错服务没成功，10 分钟后再试'); ollama_retry[0] = time.time() + 600; return st
+    """改错服务没开就自己拉起（用户不该管这个）。失败按 OLLAMA_BACKOFF 指数退避（5s → 15s → 45s），连续失败后熔断暂停自动重试；
+    可在设置里手动点「重试」，或外部自行启动后自动恢复。"""
+    with ollama_op_lock:
+        st = ollama_status()
+        if st != 'down':
+            with ollama_lock:
+                ollama_owned[0] = True
+                ollama_state.update(fails=0, next_at=0.0, delay=0, tripped=False, starting=False)
+            return st
+        with ollama_lock:
+            if ollama_state['tripped'] or time.time() < ollama_state['next_at']:
+                return st
+            if not ollama_installed():
+                first = ollama_state['fails'] == 0
+                ollama_state.update(fails=len(OLLAMA_BACKOFF) + 1, next_at=0.0, delay=0, tripped=True, starting=False)
+                if first: log('未找到改错服务 Ollama，已暂停自动启动')
+                return st
+            quiet, start_gen = ollama_state['fails'] > 0, ollama_state['gen']
+            ollama_state['starting'] = True
+        old = ollama_proc[0]
+        alive = old is not None and callable(getattr(old, 'poll', None)) and old.poll() is None
+        if alive:
+            log('改错服务暂未响应（进程仍在运行），等待恢复')
+            started = True
+        else:
+            log('改错服务没开，自动启动')
+            started = start_ollama(quiet=quiet)
+        if started:
+            end = time.time() + wait
+            while time.time() < end:
+                time.sleep(min(1.0, max(0.0, end - time.time())))
+                st = ollama_status()
+                if st != 'down':
+                    with ollama_lock:
+                        ollama_owned[0] = True
+                        ollama_state.update(fails=0, next_at=0.0, delay=0, tripped=False, starting=False)
+                    log('改错服务已恢复' if alive else '改错服务已自动启动')
+                    return st
+                p = ollama_proc[0]
+                if p is not None and callable(getattr(p, 'poll', None)) and p.poll() is not None:
+                    break
+        with ollama_lock:
+            if ollama_state['gen'] != start_gen:
+                ollama_state['starting'] = False
+                return st
+            fails = ollama_state['fails'] + 1
+            if fails <= len(OLLAMA_BACKOFF):
+                delay = OLLAMA_BACKOFF[fails - 1]
+                ollama_state.update(fails=fails, next_at=time.time() + delay, delay=delay, tripped=False, starting=False)
+                log(f'自动启动改错服务没成功（第 {fails} 次），{delay} 秒后重试')
+            else:
+                ollama_state.update(fails=fails, next_at=0.0, delay=0, tripped=True, starting=False)
+                log(f'自动启动改错服务连续失败 {fails} 次，已熔断暂停自动重试（可在设置里手动重试）')
+                notify(L('改错服务连续启动失败，已暂停自动重试：去设置里点「重试」。',
+                         'Cleanup service failed to start repeatedly; auto-retry paused. Click Retry in Settings.'), 'warn', tag='ollama')
+        return st
 
 
 # ---- 录音 / 识别 ----
@@ -1135,6 +1256,8 @@ def unloop(t):
 # （app.pyw --asr-worker），这边只用管道送音频、收文字。父 → 子：4 字节样本数 + float32；子 → 父：4 字节长度 + UTF-8（启动时先回 OK 或出错信息）。
 def asr_worker():
     """Whisper large-v3-turbo（faster-whisper，显卡，约 1GB 显存），带上常用词当提示。"""
+    global _log_to_stderr
+    _log_to_stderr = True  # 子进程不直接打开 run.log，经 stderr 交给主进程统一写盘轮转
     inp = sys.stdin.buffer; sys.stdout = None  # log() 别往管道里打印
     out = os.fdopen(os.dup(1), 'wb')  # 协议走 fd 1 的副本；fd 1 本身指到 devnull：CUDA / ctranslate2 在 C 层往 stdout 打的字不会混进管道
     os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
@@ -1192,10 +1315,23 @@ class AsrProc:
 
     def spawn(self):
         exe = Path(sys.executable).with_name('pythonw.exe')
-        with open(HERE / 'run.log', 'a', encoding='utf-8') as err:  # 子进程没接住的报错也记进 run.log
-            self.p = subprocess.Popen([str(exe), str(HERE / 'app.pyw'), '--asr-worker'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=err, cwd=HERE, creationflags=0x08000000)  # CREATE_NO_WINDOW
+        env = {**os.environ, 'PYTHONIOENCODING': 'utf-8'}
+        self.p = subprocess.Popen([str(exe), str(HERE / 'app.pyw'), '--asr-worker'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, cwd=HERE, env=env, creationflags=0x08000000)  # CREATE_NO_WINDOW
+        threading.Thread(target=self._drain_stderr, args=(self.p.stderr,), daemon=True).start()
         if (msg := self._recv()) != 'OK': raise RuntimeError(msg)
+
+    @staticmethod
+    def _drain_stderr(stream):
+        """子进程 stderr（含 log 和未捕获异常）转发到主进程 run.log，避免子进程持有日志文件句柄导致 Windows 跨天轮转失败。"""
+        try:
+            for raw in stream:
+                line = raw.decode('utf-8', errors='replace').rstrip('\r\n')
+                if line: log('[asr-worker]', line)
+        except Exception: pass
+        finally:
+            try: stream.close()
+            except Exception: pass
 
     def _recv(self):
         h = self.p.stdout.read(4)
@@ -2544,7 +2680,7 @@ class App:
         self.chrome = Chrome(root, taskbar=True, R=48)  # 卡片 r28 + 离边 20
         root.protocol('WM_DELETE_WINDOW', quit_app)
         self.state, self.sil_since, self.shown, self.mic = 'loading', time.time(), 0.0, 'ok'
-        self.notice_until, self.ol_last, self.ol_starting, self.vram = 0.0, None, 0.0, None
+        self.notice_until, self.notice_tag, self.ol_last, self.ol_starting, self.ol_req, self.ol_meta, self.vram = 0.0, None, None, 0.0, 0, None, None
         self.first_shown = False
         self.setup_proc = None  # 正在跑的 setup.ps1（设置里「下载 / 安装 / 修复」）
         self.settings = self.check_win = self.history = self.words = self.pop = None
@@ -2814,7 +2950,7 @@ class App:
     def watch_setup(self):
         if self.setup_proc.poll() is None: return self.root.after(1500, self.watch_setup)
         self.setup_proc = None
-        log('setup.ps1 结束，重新检查'); ollama_retry[0] = 0.0  # 能补救的当场补上（Whisper 重新载入，Ollama 重新试），不用重启 Quill
+        log('setup.ps1 结束，重新检查'); reset_ollama_retry()  # 能补救的当场补上（Whisper 重新载入，Ollama 重新试），不用重启 Quill
         threading.Thread(target=eng.reconcile, kwargs={'retry': True}, daemon=True).start()
         post('mode'); self.refresh_settings()
 
@@ -2905,10 +3041,11 @@ class App:
 
     def refresh_sub(self):
         if time.time() < self.notice_until: return
+        self.notice_tag = None
         self.n.c.itemconfigure(self.sub, text=fit(self.sub_text(), fnt(11), px(312), 2), fill=SUB)
 
-    def show_notice(self, text, level):
-        self.notice_until = time.time() + 15
+    def show_notice(self, text, level, tag=None):
+        self.notice_until, self.notice_tag = time.time() + 15, tag
         self.n.c.itemconfigure(self.sub, text=fit(text, fnt(11), px(312), 2), fill={'err': RED, 'ok': GREEN}.get(level, ORANGE))
         self.root.after(15100, self.refresh_sub)
 
@@ -2950,11 +3087,20 @@ class App:
 
     def ollama_loop(self):
         while True:
+            ollama_wake.clear()
+            loop_gen = ollama_snapshot()['gen']
             st = ollama_status()
-            if st == 'down': st = ensure_ollama()  # 没开就自己拉起，不用用户管
+            if st == 'down':
+                st = ensure_ollama()  # 没开就自己拉起，不用用户管
+            else:
+                with ollama_lock:
+                    ollama_owned[0] = True
+                    ollama_state.update(fails=0, next_at=0.0, delay=0, tripped=False, starting=False)
             v = llm_vram() if st == 'ok' else None
             if v != self.vram: self.vram = v; post('vram')
-            post('ollama', st); eng.reconcile(); time.sleep(8)
+            snap = ollama_snapshot(); snap['loop_gen'] = loop_gen
+            post('ollama', st, snap); eng.reconcile()
+            ollama_wake.wait(ollama_poll_delay())
 
     def idle(self):
         """闲着：没在说话 / 改错，2 分钟内没说过话，改错服务正常且在显卡上（CPU 上一批要十几秒，会挡住下一句）。"""
@@ -3006,7 +3152,8 @@ class App:
         if kind == 'state': self.set_state(a[0], *a[1:])
         elif kind == 'words': self.build_words()  # 找到新的可能听错的词：放在主页常用词卡片里
         elif kind == 'notice':
-            text, level, toast = a; self.show_notice(text, level)
+            text, level, toast = a[:3]; tag = a[3] if len(a) > 3 else None
+            self.show_notice(text, level, tag=tag)
             if toast: self.overlay.notice(text, level)
         elif kind == 'mic_bad': self.sil_since = 0
         elif kind == 'live': self.overlay.live(*a)
@@ -3020,11 +3167,20 @@ class App:
             elif n in self.waiting: w = self.waiting.pop(n); self.record(w[0], w[1], zh)
         elif kind == 'ollama':
             st = a[0]
+            snap = a[1] if len(a) > 1 else ollama_snapshot()
+            meta = (st, snap['fails'], snap['delay'], snap['tripped'])
+            if st != 'down' or snap.get('loop_gen', snap['gen']) >= self.ol_req:
+                if self.ol_starting: self.ol_starting = 0.0; self.ol_meta = None
             if st != self.ol_last:
                 log('改错服务：', st)
-                if st == 'down' and time.time() - self.ol_starting > 30: self.show_notice(L('改错服务没开：去设置里点「启动」。', 'The cleanup service is off: click Start in Settings.'), 'warn')
-            changed, self.ol_last = st != self.ol_last, st
-            if changed: self.refresh_settings(); self.update_dot()
+                if st == 'down' and time.time() - self.ol_starting > 30 and not snap['tripped']:
+                    self.show_notice(L('改错服务没开，正在自动重试（也可去设置里点「重试」）。', 'Cleanup service is off; retrying automatically (or click Retry in Settings).'), 'warn', tag='ollama')
+                elif st == 'ok' and self.ol_last == 'down' and self.notice_tag == 'ollama':
+                    self.notice_until, self.notice_tag = 0.0, None; self.refresh_sub()
+            changed, meta_changed = st != self.ol_last, meta != self.ol_meta
+            self.ol_last, self.ol_meta = st, meta
+            if changed or meta_changed: self.refresh_settings()
+            if changed: self.update_dot()
         elif kind == 'vram': self.refresh_settings()
         elif kind == 'key_recorded':
             if self.alive('settings'): self.settings.key_recorded(a[0])
@@ -3042,7 +3198,7 @@ class Settings:
 
     def __init__(self, app):
         self.app, self.recording = app, False
-        self.tip_state, self.editing_keep = 'ok', False
+        self.tip_state, self.editing_keep, self.ol_info = 'ok', False, None
         self.Wd = self.W
         self.w = sub_window(app, '设置', self.Wd)
         self.n = Neu(self.w, self.Wd, 600); self.n.c.pack()
@@ -3097,24 +3253,37 @@ class Settings:
     def sec_ol(self, n, x, y, w, draw):
         h = 192  # 标题行（右边状态点；缺东西 / 没运行时状态字左移，右边一个按钮）+ 一行说明（模型 · 在哪跑 · 占多少显存）+ 改错模型一排 + 释放显存时间一排
         if not draw: return h
-        app = self.app; st = app.ol_last
+        self.ol_info = None
+        app = self.app; st = app.ol_last; snap = ollama_snapshot()
         if st == 'down' and time.time() - app.ol_starting < 30: st = 'starting'
         self.label(n, x, y, w, h, L('改错服务', 'Cleanup'))
         act = readiness(st)[1][2]  # 没装 Ollama / 缺改错模型：右边换成跑 setup.ps1 的按钮
         if not ollama_installed(): st = 'none'
-        text, color = {'none': (L('没装 Ollama', 'No Ollama'), RED), 'ok': (L('正常', 'Running'), GREEN), 'no_model': (L(f'缺少 {LLM_MODEL}', f'Missing {LLM_MODEL}'), RED), 'down': (L('没有运行', 'Not running'), ORANGE),
-                       'starting': (L('启动中…', 'Starting…'), ORANGE), None: (L('检查中…', 'Checking…'), SUB)}[st]
+        elif st == 'down':
+            st = 'tripped' if snap['tripped'] else 'retrying' if snap['fails'] > 0 else 'down'
+        text, color = {'none': (L('没装 Ollama', 'No Ollama'), RED), 'ok': (L('正常', 'Running'), GREEN), 'no_model': (L(f'缺少 {LLM_MODEL}', f'Missing {LLM_MODEL}'), RED),
+                       'down': (L('没有运行', 'Not running'), ORANGE), 'retrying': (L('重试中', 'Retrying'), ORANGE),
+                       'tripped': (L('启动失败', 'Start failed'), RED), 'starting': (L('启动中…', 'Starting…'), ORANGE),
+                       None: (L('检查中…', 'Checking…'), SUB)}[st]
         bx = btn_x(x, w, 0, 1)
-        if act or st == 'down':
-            n.button(bx, y + 14, BTN_W, BTN_H, text=L('进行中', 'RUNNING…') if act and app.setup_proc else act or L('启动', 'START'), size=12,
+        if act or st in ('down', 'retrying', 'tripped'):
+            btn_text = L('进行中', 'RUNNING…') if act and app.setup_proc else act or (L('重试', 'RETRY') if st in ('retrying', 'tripped') else L('启动', 'START'))
+            n.button(bx, y + 14, BTN_W, BTN_H, text=btn_text, size=12,
                      color=SUB if act and app.setup_proc else TEXT, cmd=app.run_setup if act else self.start_ol)
             n.text(bx - 12, y + 14 + BTN_H / 2 - ink_up(text, 12), '● ' + text, 12, color, anchor='e')
         else: self.header_status(n, x, y, w, text, color)
         on_gpu, v = llm_opts()[1], app.vram
-        info = f'{LLM_MODEL} · ' + (L('显卡', 'GPU') if on_gpu else 'CPU' + (L('（显卡慢，暂时换）', ' (GPU slow, for now)') if LLM_GPU_LAYERS else ''))
-        if v is not None: info += L(f' · 占显存 {v} GB', f' · {v} GB VRAM') if v else L(' · 已释放显存', ' · unloaded')
-        if llm_stat: info += L(f' · 上一句 {llm_stat["secs"]:.1f} 秒', f' · last {llm_stat["secs"]:.1f} s')
-        n.text(x + 20, y + 56, info, 11, SUB, width=w - 40, lines=1)
+        if st == 'retrying':
+            info = ol_retry_info(snap)
+        elif st == 'tripped':
+            info = L(f'连续启动失败 {snap["fails"]} 次，已暂停自动重试，请点重试',
+                     f'Start failed {snap["fails"]}×; auto-retry paused — click Retry')
+        else:
+            info = f'{LLM_MODEL} · ' + (L('显卡', 'GPU') if on_gpu else 'CPU' + (L('（显卡慢，暂时换）', ' (GPU slow, for now)') if LLM_GPU_LAYERS else ''))
+            if v is not None: info += L(f' · 占显存 {v} GB', f' · {v} GB VRAM') if v else L(' · 已释放显存', ' · unloaded')
+            if llm_stat: info += L(f' · 上一句 {llm_stat["secs"]:.1f} 秒', f' · last {llm_stat["secs"]:.1f} s')
+        tid = n.text(x + 20, y + 56, info, 11, SUB, width=w - 40, lines=1)
+        if st == 'retrying': self.ol_info = (tid, w - 40, info)
         self.row_label(n, x, y + 86, L('改错模型', 'Model'))
         for i, (k, name) in enumerate(LLM_MODELS):
             n.button(btn_x(x, w, i, 2), y + 86, BTN_W, BTN_H, text=L(*name), size=12, on=k == LLM_MODEL, cmd=lambda k=k: self.set_llm(k))
@@ -3195,6 +3364,14 @@ class Settings:
     def tick(self, level, mic):
         if mic != self.tip_state:
             self.tip_state = mic; self.build(); return
+        if self.ol_info:
+            tid, iw, last = self.ol_info
+            snap = ollama_snapshot()
+            if not snap['tripped'] and snap['fails'] > 0:
+                info = ol_retry_info(snap)
+                if info != last:
+                    self.n.c.itemconfigure(tid, text=fit(info, fnt(11), px(iw), 1))
+                    self.ol_info = (tid, iw, info)
         if not self.bar: return
         c = self.n.c; _, y0, _, y1 = c.coords(self.bar)
         c.coords(self.bar, px(self.bar_x), y0, px(self.bar_x) + level * px(self.bar_w), y1)
@@ -3253,7 +3430,9 @@ class Settings:
         self.build()
 
     def start_ol(self):
-        start_ollama(); self.app.ol_starting = time.time(); self.app.refresh_settings()
+        self.app.ol_req = reset_ollama_retry(wake=True)
+        self.app.ol_starting = time.time()
+        self.app.refresh_settings()
 
 
 def close_btn(n, w, cmd):
@@ -3615,7 +3794,11 @@ def readiness(ol):
     if not ollama_installed():
         rows.append(('fail', L('没装 Ollama：它负责改语病和翻译，没有它只能原样输出。', 'Ollama is not installed. It does the cleanup and translation; without it your words are typed as is.'), L('安装', 'INSTALL')))
     elif ol == 'no_model': rows.append(('fail', L(f'还没下载改错模型 {LLM_MODEL}（约 2.6GB）。', f'Cleanup model {LLM_MODEL} (about 2.6 GB) not downloaded yet.'), L('下载', 'DOWNLOAD')))
-    elif ol == 'down': rows.append(('warn', L('改错服务没在运行，Quill 会自动启动它。', 'The cleanup service is not running; Quill starts it automatically.'), None))
+    elif ol == 'down':
+        if ollama_snapshot()['tripped']:
+            rows.append(('warn', L('改错服务连续启动失败，已暂停自动重试。', 'The cleanup service failed to start repeatedly; auto-retry is paused.'), None))
+        else:
+            rows.append(('warn', L('改错服务没在运行，Quill 会自动启动它。', 'The cleanup service is not running; Quill starts it automatically.'), None))
     elif ol is None: rows.append(('info', L('检查中…', 'Checking…'), None))
     else: rows.append(('ok', L(f'Ollama 正常，改错模型 {LLM_MODEL} 在。', f'Ollama is running and cleanup model {LLM_MODEL} is ready.') + ('' if nvidia_gpu() and LLM_GPU_LAYERS else L('现在用 CPU 改错，每句约 5~8 秒。', ' Cleanup runs on the CPU, about 5–8 s per sentence.')), None))
     return rows
@@ -3670,6 +3853,7 @@ def quit_app():
         if pid.value == os.getpid() and (saved := clip_save()): clip_restore(saved)
     except Exception: pass
     log('退出（quit_app）')
+    close_log()
     os._exit(0)
 
 
@@ -3682,14 +3866,11 @@ if __name__ == '__main__':
         h = user32.FindWindowW(None, TITLE)
         if h: user32.ShowWindow(h, 9); user32.SetForegroundWindow(h)
         sys.exit(0)
-    try: (HERE / 'run.prev.log').write_bytes((HERE / 'run.log').read_bytes())  # 上一轮的日志留一份：莫名退出时才查得到原因
-    except Exception: pass
-    (HERE / 'run.log').write_text('', encoding='utf-8')
     log('启动' + ('（自检模式）' if SELFTEST else ''))
     try:  # 闪退（原生崩溃）时把各线程栈写进 crash.log；正常退出和异常退出都在 run.log 记一行
         import faulthandler, atexit
         _crash = open(HERE / 'crash.log', 'a', encoding='utf-8'); faulthandler.enable(_crash, all_threads=True)
-        atexit.register(lambda: log('进程退出（atexit）'))
+        atexit.register(lambda: (log('进程退出（atexit）'), close_log()))
     except Exception: pass
     trim_history()
     try: ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('local.voice-input')  # 任务栏显示自己的图标
