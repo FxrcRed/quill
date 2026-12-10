@@ -1,10 +1,33 @@
 """改错效果测试（只测文字，不用麦克风，可以和 Quill 同时开着）：.venv\\Scripts\\python.exe fix_test.py
 每个用例是几段原话（原来按停顿切的），拼成一整句送去改错（和实际一样：松开后 Whisper 整段认出来的一句），打印结果。"""
-import importlib.machinery, importlib.util, sys, time
+import importlib.machinery, importlib.util, shutil, sys, time
+from functools import cache, partial
 from pathlib import Path
-HERE = Path(__file__).parent
-loader = importlib.machinery.SourceFileLoader('app', str(HERE / 'app.pyw')); spec = importlib.util.spec_from_loader('app', loader)
-m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+from typing import NamedTuple
+from unittest.mock import patch
+from tools.test_env import isolate
+
+HERE = Path(__file__).resolve().parent
+
+
+@cache
+def get_app():
+    """只导入用例时无需加载应用。模型评测沿用本机模型与词表，写盘限于临时目录。"""
+    loader = importlib.machinery.SourceFileLoader('app', str(HERE / 'app.pyw'))
+    spec = importlib.util.spec_from_loader('app', loader)
+    app = importlib.util.module_from_spec(spec)
+    loader.exec_module(app)
+    words = app.WORDS_FILE
+    isolate(app)
+    if words.is_file():
+        shutil.copyfile(words, app.WORDS_FILE)
+    return app
+
+
+def __getattr__(name):
+    if name == 'm':
+        return get_app()
+    raise AttributeError(name)
 
 CASES = [  # 造的句子，仿真实识别里的错误类型（重说、切在半句、识别错词、改口；段的切法模拟停顿）
     ["Well, here's some change I want to", "Change Today So in the profile page The button on the right up It's not necessary, so you can remove it."],
@@ -51,11 +74,42 @@ TIDY_CASES = [  # 说中文 → 出中文的规则清理：本来就该这么说
     "这个窗口的位置不对。", "我把文件拖过去，它就打不开了，就很麻烦。", "我们可以用这个，这个是免费的。",
 ]
 
+class Result(NamedTuple):
+    text: str
+    status: str
+    error: str = ''
+
+
+def evaluate(segs, lang='en', out='en'):
+    """同步走同一个 Seg.prep，等到模型完整答复后计分，包括易混词判定。"""
+    m = get_app()
+    text = ('' if lang == 'zh' else ' ').join(segs)
+    seg = m.Seg(text, m.Job(False, lang, out).seg_lang, enqueue=False)
+    deadline = time.monotonic() + 120  # 与 Seg.get('fixed') 的等待上限一致
+    try:
+        with patch.object(m, 'is_term', partial(m.is_term, strict=True)):
+            needs_model = seg.prep()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('cleanup timed out during preparation')
+        if not needs_model:
+            return Result(seg.text, 'skipped')
+        fields = m.llm(seg.text, lang=seg.lang, strict=True, timeout=min(60, remaining))
+        if time.monotonic() > deadline:
+            raise TimeoutError('cleanup timed out before complete response')
+        return Result(fields['fixed'], 'model')
+    except Exception as exc:
+        return Result(seg.text, 'fallback', f'{type(exc).__name__}: {exc}')
+
+
 def one(segs, lang='en', out='en'):
-    """和 Job.finish 一样：整句当一段去改。"""
-    return m.Seg(('' if lang == 'zh' else ' ').join(segs), m.Job(False, lang, out).seg_lang).get('fixed')
+    result = evaluate(segs, lang, out)
+    if result.error:
+        raise RuntimeError(result.error)
+    return result.text
 
 def run(lang='en', out='en'):
+    m = get_app()
     t0 = time.time()
     if out == 'zh':
         for t in TIDY_CASES: print('规则：', t, '->', m.zh_tidy(t), '（送模型）' if m.zh_needs_llm(m.zh_tidy(t)) else '')
@@ -66,6 +120,5 @@ def run(lang='en', out='en'):
     print(f'共 {time.time() - t0:.1f}s')
 
 if __name__ == '__main__':
-    import threading; threading.Thread(target=m.fix_worker, daemon=True).start()
     a = sys.argv[1:]  # fix_test.py [zh | zhzh]（zhzh：说中文 → 出中文）
     run('zh' if {'zh', 'zhzh'} & set(a) else 'en', 'zh' if 'zhzh' in a else 'en')

@@ -1,39 +1,44 @@
-r"""用法：.venv\Scripts\python.exe tools\ready_test.py <项目目录> <截图前缀>。状态判断（设置页识别模型 / 改错服务卡片用）的测试：不启动 Quill 本体（用户的 Quill 开着也行），
-假装各种缺东西的情形（eng.wh_state、Ollama 状态、模型文件）检查 readiness() 的结果。卡片样子看 ui_test.py 截的设置页。"""
-import importlib.machinery, importlib.util, ctypes, sys
-import tkinter as tk
+"""Offline readiness checks. The older optional project and screenshot-prefix arguments are accepted."""
 from pathlib import Path
-ctypes.windll.shcore.SetProcessDpiAwareness(1)
-HERE = Path(sys.argv[1]); OUT = sys.argv[2]
-loader = importlib.machinery.SourceFileLoader('app', str(HERE / 'app.pyw')); spec = importlib.util.spec_from_loader('app', loader)
-m = importlib.util.module_from_spec(spec); loader.exec_module(m)
-m.load_fonts()
-root = tk.Tk(); root.withdraw(); m.root = root; m.S = root.winfo_fpixels('1i') / 96
-m.setup_fonts(root)
+import sys
+from unittest.mock import patch
 
-class FakeApp:
-    ol_last = 'ok'
-    def __init__(self):
-        self.root = root; root.geometry('400x600+1400+40'); root.deiconify(); self.chrome = m.Chrome(root, R=48)
-app = FakeApp()
-ok = lambda c, t: print(('通过 ' if c else '失败 ') + t)
-m.nvidia_gpu = lambda: 'NVIDIA GeForce RTX 4070 Laptop GPU'
-m.eng.load_error = ''
-levels = lambda ol: [r[0] for r in m.readiness(ol)]
+from test_env import isolate, load_app
 
-m.eng.wh_state = 'ok'
-ok(levels('ok') == ['ok', 'ok'], '全齐：两行都是绿')
-m.eng.wh_state = 'nogpu'; m.nvidia_gpu = lambda: ''; m.LLM_GPU_LAYERS = 0
-ok(levels('ok')[0] == 'fail' and m.readiness('ok')[0][2] is None, '没有 N 卡：红、没有按钮（装不了）')
-m.nvidia_gpu = lambda: 'GPU'; m.LLM_GPU_LAYERS = -1
-m.eng.wh_state = 'nolib'; ok(m.readiness('ok')[0][:1] + m.readiness('ok')[0][2:] == ('fail', '修复'), '缺 cuBLAS：红 + 修复')
-m.eng.wh_state = 'nomodel'; ok(m.readiness('ok')[0][2] == '下载', '没下 Whisper 模型：下载')
-m.eng.wh_state = 'error'; ok(m.readiness('ok')[0][0] == 'fail', '识别模型载入失败：红')
-m.eng.wh_state = 'ok'
-ok(m.readiness('no_model')[1][:1] + m.readiness('no_model')[1][2:] == ('fail', '下载'), '没有 qwen 模型：红 + 下载')
-ok(m.readiness('down')[1][0] == 'warn' and m.readiness('down')[1][2] is None, 'Ollama 没开：橙、无按钮（会自动启动）')
-real_which, real_exists = m.shutil.which, m.os.path.exists; m.shutil.which = lambda n: None; m.os.path.exists = (lambda e: (lambda p: False if 'ollama.exe' in str(p).lower() else e(p)))(m.os.path.exists)
-ok(m.readiness('down')[1][:1] + m.readiness('down')[1][2:] == ('fail', '安装'), '没装 Ollama：红 + 安装')
-m.shutil.which, m.os.path.exists = real_which, real_exists
 
-print('完成')
+def run(project=None):
+    m = load_app(project)
+    isolate(m)
+    for ui in ('zh', 'en'):
+        m.cfg['ui'] = ui
+        fix, download, install = m.L('修复', 'FIX'), m.L('下载', 'DOWNLOAD'), m.L('安装', 'INSTALL')
+        with patch.object(m, 'nvidia_gpu', return_value='Test GPU'), patch.object(m, 'LLM_GPU_LAYERS', -1), \
+             patch.object(m, 'ollama_installed', return_value=True) as installed, \
+             patch.object(m, 'ollama_snapshot', return_value={'tripped': False}) as snapshot:
+            def check(row, level, action):
+                if (row[0], row[2]) != (level, action):
+                    raise AssertionError((ui, row, level, action))
+
+            for state, level, action in (
+                ('ok', 'ok', None), ('loading', 'info', None), ('nogpu', 'fail', None),
+                ('nolib', 'fail', fix), ('noyoudao', 'fail', download),
+                ('nomodel', 'fail', download), ('error', 'fail', fix),
+            ):
+                m.eng.wh_state = state
+                check(m.readiness('ok')[0], level, action)
+            check(m.readiness('ok')[1], 'ok', None)
+            check(m.readiness('no_model')[1], 'fail', download)
+            down = m.readiness('down')[1]
+            check(down, 'warn', None)
+            snapshot.return_value = {'tripped': True}
+            paused = m.readiness('down')[1]
+            check(paused, 'warn', None)
+            if paused[1] == down[1]:
+                raise AssertionError('Paused retries need a distinct status')
+            installed.return_value = False
+            check(m.readiness('down')[1], 'fail', install)
+    print('readiness OK (zh, en)')
+
+
+if __name__ == '__main__':
+    run(Path(sys.argv[1]) if len(sys.argv) > 1 else None)

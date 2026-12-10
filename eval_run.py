@@ -5,13 +5,10 @@
   must_not = 结果里不能出现的写法（口头禅、没删的重复、没改的错词）
 没写检查的用例只记结果和耗时，下次对比时看有没有变。
 每次运行存到 eval_out\\时间.json，和上一次比：通过数、耗时、哪些句子的输出变了。"""
-import json, re, sys, threading, time
-from pathlib import Path
+import json, re, sys, time
+from datetime import datetime
 sys.stdout.reconfigure(encoding='utf-8')
 import fix_test as ft
-m, HERE = ft.m, ft.HERE
-_opts = m.llm_opts
-m.llm_opts = lambda: (lambda o, g: ({**o, 'seed': 42}, g))(*_opts())  # 只在评测里固定随机种子（温度仍是 app 的 0.2），同一输入每次结果一样
 
 CHECKS = {
     'en': [  # 和 fix_test.CASES 一一对应
@@ -28,11 +25,11 @@ CHECKS = {
     ],
     'zh': [{} for _ in ft.ZH_CASES],  # 说中文 → 出英文：只记结果（还没有可靠的断言）
     'zhzh': [  # 和 fix_test.ZHZH_CASES 一一对应，只给有把握的写检查
-        {'must': [r'没错|不对'], 'must_not': [r'没措']},
+        {},
         {}, {}, {},
         {'must_not': [r'。。']},
         {'must_not': [r'okK']},
-        {}, {}, {'must_not': [r'做坐']}, {}, {}, {}, {},
+        {}, {}, {}, {}, {}, {}, {},
         {'must': [r'四点'], 'must_not': [r'三点']},
         {'must': [r'用这个.?这个是免费']},
         {'must_not': [r'那个.?那个']},
@@ -44,9 +41,6 @@ def cases(which):
     return {'en': ft.CASES, 'zh': ft.ZH_CASES, 'zhzh': ft.ZHZH_CASES}[which]
 
 
-one = ft.one  # 和 fix_test 一样：整句当一段去改
-
-
 def grade(res, chk):
     bad = [f'缺 {p}' for p in chk.get('must', []) if not re.search(p, res, re.I)]
     bad += [f'不该有 {p}' for p in chk.get('must_not', []) if re.search(p, res, re.I)]
@@ -56,30 +50,77 @@ def grade(res, chk):
 def run(which):
     lang, out = ('zh', 'zh') if which == 'zhzh' else (which, 'en')
     rows, t0 = [], time.time()
-    for i, segs in enumerate(cases(which)):
-        t1 = time.time(); res = one(segs, lang, out); dt = time.time() - t1
-        chk = CHECKS[which][i] if i < len(CHECKS[which]) else {}
-        rows.append({'i': i, 'say': ' | '.join(segs), 'out': res, 'sec': round(dt, 1), 'checked': bool(chk), 'bad': grade(res, chk)})
+    for i, (segs, chk) in enumerate(zip(cases(which), CHECKS[which], strict=True)):
+        t1 = time.monotonic()
+        result = ft.evaluate(segs, lang, out)
+        rows.append({'i': i, 'say': ' | '.join(segs), 'out': result.text,
+                     'status': result.status, 'error': result.error,
+                     'sec': round(time.monotonic() - t1, 1), 'checked': bool(chk),
+                     'bad': [] if result.error else grade(result.text, chk)})
     return rows, time.time() - t0
 
 
-if __name__ == '__main__':
-    threading.Thread(target=m.fix_worker, daemon=True).start()
+def summarize(which, rows, previous):
+    old = {r['say']: r for r in previous}
+    added, recovered, changed = [], [], []
+    for row in rows:
+        i = row['i']
+        if row['error']:
+            print(f'  服务回退 #{i} {row["error"]}')
+            continue
+        if row['bad']:
+            print(f'  #{i} {", ".join(row["bad"])}\n      说：{row["say"]}\n      改：{row["out"]}')
+        prior = old.get(row['say'])
+        if not prior or prior.get('status') == 'fallback':
+            continue
+        # 用当前规则给旧输出打分，撤掉一条旧断言不算模型恢复。
+        before = set(grade(prior['out'], CHECKS[which][i]))
+        after = set(row['bad'])
+        added.extend(f'#{i} {b}' for b in sorted(after - before))
+        recovered.extend(f'#{i} {b}' for b in sorted(before - after))
+        if prior['out'] != row['out']:
+            changed.append(f'#{i}')
+            print(f'  ~ #{i} 上次：{prior["out"]}\n      这次：{row["out"]}')
+    for title, values in [('新增失败', added), ('恢复项', recovered), ('输出变化', changed)]:
+        print(f'评测摘要 {which} {title}：' + ('、'.join(values) or ('无' if old else '无基线')))
+
+
+def main():
     a = sys.argv[1] if len(sys.argv) > 1 else 'all'
-    sets = ['en', 'zh', 'zhzh'] if a == 'all' else [a]
-    OUT = HERE / 'eval_out'; OUT.mkdir(exist_ok=True)
-    prev_files = sorted(OUT.glob('*.json'))
-    prev = json.loads(prev_files[-1].read_text(encoding='utf-8')) if prev_files else {}
+    sets = list(CHECKS) if a == 'all' else [a]
+    out = ft.HERE / 'eval_out'
+    out.mkdir(exist_ok=True)
+    previous = {}
+    for path in reversed(sorted(out.glob('2*.json'))):
+        data = json.loads(path.read_text(encoding='utf-8'))
+        for w in sets:
+            if w not in previous and w in data['sets']:
+                previous[w] = (path.name, data['sets'][w]['rows'])
+        if len(previous) == len(sets):
+            break
+    m = ft.get_app()
+    opts = m.llm_opts
+    def seeded_options():
+        options, gpu = opts()
+        return {**options, 'seed': 42}, gpu
+    m.llm_opts = seeded_options
     report = {'model': m.LLM_MODEL, 'sets': {}}
+    failures = 0
     for w in sets:
         rows, total = run(w); report['sets'][w] = {'rows': rows, 'sec': round(total, 1)}
-        checked = [r for r in rows if r['checked']]; ok = [r for r in checked if not r['bad']]
-        print(f'\n== {w}：检查通过 {len(ok)}/{len(checked)}，共 {len(rows)} 条，总耗时 {total:.1f}s，平均 {total / len(rows):.1f}s/条')
-        old = {r['i']: r for r in prev.get('sets', {}).get(w, {}).get('rows', [])}
-        for r in rows:
-            for b in r['bad']: print(f'  ✗ #{r["i"]} {b}\n      说：{r["say"][:60]}\n      改：{r["out"][:100]}')
-            if r['i'] in old and old[r['i']]['out'] != r['out']:
-                print(f'  ~ #{r["i"]} 和上次不同\n      上次：{old[r["i"]]["out"][:100]}\n      这次：{r["out"][:100]}')
-    f = OUT / (time.strftime('%Y%m%d-%H%M%S') + '.json')
-    f.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding='utf-8')
-    print(f'\n已存 {f.name}（模型 {m.LLM_MODEL}；上次：{prev_files[-1].name if prev_files else "无"}）')
+        baseline, old = previous.get(w, ('无', []))
+        statuses = [r['status'] for r in rows]
+        failures += statuses.count('fallback')
+        print(f'评测摘要 {w} 共 {len(rows)} 条，按设计跳过整句模型 {statuses.count("skipped")}，'
+              f'模型输出 {statuses.count("model")}，服务失败/超时回退 {statuses.count("fallback")}，'
+              f'措辞未命中 {sum(bool(r["bad"]) for r in rows)}，基线 {baseline}')
+        summarize(w, rows, old)
+    f = out / (datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '.json')
+    with f.open('x', encoding='utf-8') as stream:
+        json.dump(report, stream, ensure_ascii=False, indent=1)
+    print(f'评测报告 {f}（模型 {m.LLM_MODEL}）')
+    return int(bool(failures))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

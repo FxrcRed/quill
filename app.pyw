@@ -11,6 +11,8 @@ import sounddevice as sd
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageTk
 
 HERE = Path(__file__).parent
+# A test worker shares its parent's fixture directory; model files still live under HERE.
+WORKER_DATA = Path(sys.argv[3]) if sys.argv[1:3] == ['--asr-worker', '--data-dir'] and len(sys.argv) == 4 else HERE
 TITLE = 'Quill'
 LLM_URL = 'http://127.0.0.1:11434'
 LLM_MODEL = 'qwen3:4b'  # 设置「改错模型」里选（cfg['llm']）：4B 约 2.9GB 显存、快约 35%；8B 约 4.5GB，很乱的话（重说、改口）改得更准
@@ -253,7 +255,7 @@ def L(zh, en): return en if ui_lang() == 'en' else zh  # 界面上的字：中�
 LANGS = {'auto': 'AUTO', 'en': 'EN', 'zh': 'CN'}  # 说哪种语言，主页按钮按这个顺序循环
 
 cfg = {'hotkey': 0xA3, 'device': None, 'lang': 'auto', 'zh_out': 'en', 'keep': '2m', 'hist': True, 'hist_days': 0}  # hist：存不存记录；hist_days：只留最近几天（0 = 永久）；keep：不用多久释放显存（见 KEEPS）；lang：auto 自动 / en 说英文 / zh 说中文；zh_out：说中文时出英文 / 出中文
-try: cfg.update(json.loads((HERE / 'settings.json').read_text(encoding='utf-8')))
+try: cfg.update(json.loads((WORKER_DATA / 'settings.json').read_text(encoding='utf-8')))
 except Exception: pass
 if cfg.get('llm') in dict(LLM_MODELS): LLM_MODEL = cfg['llm']
 
@@ -286,7 +288,7 @@ def cublas_dirs():
 
 LLM_GPU_LAYERS = -1 if nvidia_gpu() else 0  # 没有 NVIDIA 显卡：改错直接用 CPU，别让 watch_gpu 去测速
 
-WORDS_FILE = HERE / 'words.txt'  # 常用词表（人名、项目名、中英混说的词），一行一个，# 开头是注释；识别听错时模型按它的写法改
+WORDS_FILE = WORKER_DATA / 'words.txt'  # 常用词表（人名、项目名、中英混说的词），一行一个，# 开头是注释；识别听错时模型按它的写法改
 WORDS_HEAD = ('# 常用词：一行一个（人名、项目名、中英混说的词）。存盘后下一句就生效。\n'
               '# 只写词：大小写统一成这里的写法（github → GitHub），也提示改错模型。\n'
               '# 「正确写法: 听错的写法, 另一种听错的写法」：识别出听错的写法时看上下文决定换不换（cloud 也可能真是云；每次多约 0.2 秒），例如  Claude: cloud\n')
@@ -328,10 +330,10 @@ TERM_PROMPT = ('One word in this sentence was replaced by ___. It is either "{te
                'Choose "{heard}" only when the sentence clearly uses its ordinary meaning; if unsure, choose "{term}". '
                'Answer only JSON {{"word": "{term}"}} or {{"word": "{heard}"}}.')
 _term_memo = {}
-def is_term(t, rx, term, heard):
+def is_term(t, rx, term, heard, *, strict=False):
     """句子里的 heard 是不是 term（cloud 可能真是云）。约 0.2 秒；同一句只问一次；出错算是 term（和以前直接替换一样）。"""
     q = rx.sub('___', t)
-    if (q, term) not in _term_memo:
+    if strict or (q, term) not in _term_memo:
         # format 只给 'json' 时模型常自己编一大段 JSON（复述题目 + 分析，几百 token、4~13 秒，读不到 word 才碰巧按 term 算）；限死成两个选项
         body = {'model': LLM_MODEL, 'stream': False, 'think': False, 'keep_alive': cfg.get('keep', '2m'),
                 'format': {'type': 'object', 'properties': {'word': {'enum': [term, heard]}}, 'required': ['word']},
@@ -340,7 +342,11 @@ def is_term(t, rx, term, heard):
         try:
             with urllib.request.urlopen(urllib.request.Request(LLM_URL + '/api/chat', json.dumps(body).encode(), {'Content-Type': 'application/json'}), timeout=10) as r:
                 w = str(json.loads(json.loads(r.read())['message']['content']).get('word', ''))
-        except Exception as e: log('判断易混词失败：', repr(e)); return True
+            if strict and w.lower() not in (term.lower(), heard.lower()):
+                raise ValueError('invalid word in term response')
+        except Exception as e:
+            if strict: raise
+            log('判断易混词失败：', repr(e)); return True
         if len(_term_memo) > 200: _term_memo.clear()
         _term_memo[q, term] = w.lower() != heard.lower()
         log(f'易混词 {heard} → {term if _term_memo[q, term] else heard}')
@@ -486,7 +492,7 @@ def fix_apos(t):
     """qwen 在 JSON 模式下偶尔把撇号写成「: 」（didn't → didn: t，history 里有过）：只认常见缩写，换回撇号。"""
     return _APOS.sub(lambda m: (m.group(1) and m.group(1) + 'n' or m.group(2) or m.group(4)) + "'" + (m.group(3) or m.group(5)), t)
 
-def llm(text, on_field=None, timeout=60, watch=True, lang='en'):  # watch=False：预热那种很短的请求不算进显卡测速
+def llm(text, on_field=None, timeout=60, watch=True, lang='en', *, strict=False):  # watch=False：预热那种很短的请求不算进显卡测速
     """流式调 Ollama：JSON 里每个字段一写完就回调 on_field(名字, 内容)，英文不用等中文翻译生成完。返回所有字段。"""
     keys, (opts, on_gpu) = ('fixed',) if lang == 'zhzh' else FIELDS, llm_opts()
     body = {'model': LLM_MODEL, 'stream': True, 'think': False, 'keep_alive': cfg.get('keep', '2m'), 'format': 'json', 'options': opts,
@@ -509,6 +515,9 @@ def llm(text, on_field=None, timeout=60, watch=True, lang='en'):  # watch=False�
             if m.get('done'): stats = m
     try: full = json.loads(buf)
     except Exception: full = {}
+    if strict and (not stats or not isinstance(full, dict) or
+                   any(not isinstance(full.get(k), str) or not full[k].strip() for k in keys)):
+        raise ValueError('incomplete cleanup response')
     for k in keys:
         if k not in got: give(k, str(full.get(k) or ('' if k == 'zh' else text)).strip())
     last_llm[0] = time.time()
@@ -770,12 +779,12 @@ def zh_punct(t):
 
 class Seg:
     """一句话：识别好的原文 + 改错结果（后台改，每个字段一出来就能用）。"""
-    def __init__(self, raw, lang='en'):
+    def __init__(self, raw, lang='en', *, enqueue=True):
         self.raw, self.lang, self.out, self.cv = raw, lang, {}, threading.Condition()
         self.text = raw  # 送去改的文字，prep() 在后台换词 / 理干净
         self.failed = False  # 改错服务出错、原样输出了（浮窗左边显示橙色「!」）
         if lang == 'zhzh': self.out['zh'] = ''  # 说中文 → 出中文：没有翻译那行
-        fixq.put(self)
+        if enqueue: fixq.put(self)
 
     def prep(self):
         """后台（fix_worker）里做：先按常用词表换掉听错的词，出中文再用规则删口头禅 / 重复。返回还要不要送模型改。
@@ -1316,7 +1325,10 @@ class AsrProc:
     def spawn(self):
         exe = Path(sys.executable).with_name('pythonw.exe')
         env = {**os.environ, 'PYTHONIOENCODING': 'utf-8'}
-        self.p = subprocess.Popen([str(exe), str(HERE / 'app.pyw'), '--asr-worker'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        cmd = [str(exe), str(HERE / 'app.pyw'), '--asr-worker']
+        if WORDS_FILE.parent != HERE:
+            cmd.extend(['--data-dir', str(WORDS_FILE.parent.resolve())])
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, cwd=HERE, env=env, creationflags=0x08000000)  # CREATE_NO_WINDOW
         threading.Thread(target=self._drain_stderr, args=(self.p.stderr,), daemon=True).start()
         if (msg := self._recv()) != 'OK': raise RuntimeError(msg)

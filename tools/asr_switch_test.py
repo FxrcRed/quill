@@ -1,14 +1,15 @@
 """Local GPU integration check with bundled test audio. No microphone, settings writes or paste."""
-from pathlib import Path
-import sys
 import time
 import wave
 from unittest.mock import patch
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fix_test import m
+from test_env import isolate, load_app
+
+m = load_app(hardware=True)
+isolate(m)
+m.LLM_MODEL = 'qwen3:4b'
 
 
 def samples(name):

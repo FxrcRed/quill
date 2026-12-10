@@ -1,5 +1,6 @@
-"""中文识别字错率（CER）：eval_zh\*.wav 用 Whisper 认一遍，和 eval_zh\labels.txt（用户校对过的正确文字）比。
-.venv\Scripts\python.exe cer_eval.py [ctx]   （ctx：把上一句的正确文字也放进提示，模拟「带上文」）
+r"""中文识别字错率（CER）：eval_zh\*.wav 用 Whisper 认一遍，和 eval_zh\labels.txt（用户校对过的正确文字）比。
+.venv\Scripts\python.exe cer_eval.py [ctx] [fix] [nosmart] （ctx：把上一句的正确文字也放进提示）
+默认不送整句模型；fix 每句都送；fix nosmart 仅送带改口的句子，与应用的整句改错策略相同。
 解码参数开关：temp0 / temp02 / beam1 / vad / nots；noprompt 不带提示；后处理默认和 app 一致（apply_glossary + zh_tidy），nopy / notidy 关掉。
 比较时去掉标点、空格，英文转小写。结果存 eval_out\cer_<时间>.txt，并和上一次比。"""
 import os, re, sys, time, wave
@@ -32,14 +33,12 @@ labels = []
 D = HERE / 'eval_zh' / ('auto' if 'auto' in sys.argv else '')  # auto：harvest.py 自动收的样本
 for line in (D / 'labels.txt').read_text(encoding='utf-8').splitlines():
     if line.strip() and not line.startswith('#') and '\t' in line: labels.append(line.split('\t', 1))
-ctx, fix = 'ctx' in sys.argv, 'fix' in sys.argv  # fix：识别结果再走一遍「说中文 → 出中文」的改错（和 app 一样），算改错后的字错率
+ctx, fix = 'ctx' in sys.argv, 'fix' in sys.argv
+only_corrections = 'nosmart' in sys.argv
 import fix_test as ft  # 借 app.pyw 的 pinyin_fix / 改错
 if fix:
-    import threading
     _opts = ft.m.llm_opts
     ft.m.llm_opts = lambda: (lambda o, g: ({**o, 'seed': 42}, g))(*_opts())  # 同 eval_run：固定随机种子
-    threading.Thread(target=ft.m.fix_worker, daemon=True).start()
-    if 'nosmart' not in sys.argv: ft.m.zh_needs_llm = lambda t: True  # 每句都送模型（nosmart：和 app 一样只送带改口的）
 from faster_whisper import WhisperModel
 _m = next((a[6:] for a in sys.argv if a.startswith('model=')), 'whisper')  # model=whisper-large-v3：换 models\ 下别的模型比
 wh = WhisperModel(str(HERE / 'models' / _m), device='cuda', compute_type='int8_float16')
@@ -64,12 +63,14 @@ for name, ref in labels:
     elif 'half1' in sys.argv or 'half2' in sys.argv: hyp = ft.m.pinyin_fix(hyp, [t for t in _t if re.fullmatch(r'[一-鿿]{2,}', t)])
     else: hyp = ft.m.apply_glossary(ft.m.zh_punct(hyp))  # 和 app 一样：标点换全角 → 词表替换 + 拼音换回中文词
     if 'notidy' not in sys.argv: hyp = ft.m.zh_tidy(hyp)  # 和 app「说中文 → 出中文」一样删口头禅 / 重复
-    if fix: hyp = ft.one([hyp], 'zh', 'zh') or hyp
+    if fix and (not only_corrections or ft.m.zh_needs_llm(hyp)):
+        hyp = ft.m.llm(hyp, lang='zhzh', strict=True)['fixed']
     e, n = dist(norm(hyp), norm(ref)), len(norm(ref)); errs += e; chars += n; prev = ref
     lines.append(f'{name}\t{e}/{n}\t{hyp}' + ('' if e == 0 else f'\n\t\t对：{ref}'))
 cer = errs / max(chars, 1)
 flags = ' '.join(a for a in sys.argv[1:] if a != 'auto')
-head = (f'CER {cer:.2%}（{errs}/{chars} 字，{len(labels)} 段{"，带上文" if ctx else ""}{"，改错后" if fix else ""}）'
+mode = ('仅改口送模型' if only_corrections else '每句送模型') if fix else '无整句模型'
+head = (f'CER {cer:.2%}（{errs}/{chars} 字，{len(labels)} 段{"，带上文" if ctx else ""}，{mode}）'
         f' Whisper 共 {sum(secs):.1f}s 最慢 {max(secs, default=0):.2f}s' + (f' [{flags}]' if flags else ''))
 outd = HERE / 'eval_out'; outd.mkdir(exist_ok=True)
 pre = 'cerauto_' if 'auto' in sys.argv else 'cer_'  # 两套评测集各自和上一次比

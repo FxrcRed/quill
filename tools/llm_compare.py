@@ -1,14 +1,12 @@
 """改错模型对比：同一批原话分别给几个 Ollama 模型改（直接输入模式），打印结果和耗时。
 .venv\\Scripts\\python.exe tools\\llm_compare.py [模型 ...]   （默认 qwen3:8b qwen3:4b）
 原话 = recordings\\*.wav 的 Whisper 识别结果（缓存在 recordings\\whisper.json）+ fix_test.py 的英文用例。"""
-import importlib.machinery, importlib.util, json, os, sys, time, wave
+import json, os, sys, time, wave
 from pathlib import Path
 import numpy as np
 HERE = Path(__file__).resolve().parent.parent
-def load_py(name, path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path)); spec = importlib.util.spec_from_loader(name, loader)
-    mod = importlib.util.module_from_spec(spec); loader.exec_module(mod); return mod
-m = load_py('app', HERE / 'app.pyw')
+sys.path.insert(0, str(HERE))
+from fix_test import m, CASES
 
 def whisper_texts():
     cache = HERE / 'recordings' / 'whisper.json'
@@ -26,9 +24,7 @@ def whisper_texts():
     return list(got.values())
 
 texts = whisper_texts()
-ft = (HERE / 'fix_test.py').read_text(encoding='utf-8')  # 只取 CASES，不 import fix_test（它会再载一遍 app）
-cases = eval(ft[ft.index('CASES = ['):].split('\n]\n')[0].split('=', 1)[1] + '\n]')
-texts += [' '.join(c) for c in cases]
+texts += [' '.join(c) for c in CASES]
 
 models = sys.argv[1:] or ['qwen3:8b', 'qwen3:4b']
 res = {}
